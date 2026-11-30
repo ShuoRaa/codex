@@ -287,6 +287,10 @@ mod imp {
         read_until(&mut tty, timeout, |buffer| parse_cursor_position(buffer))
     }
 
+    pub(crate) fn supports_da1() -> bool {
+        DA1_SUPPORTED.load(Ordering::Relaxed)
+    }
+
     /// A DA1 reply follows reports the terminal generated before we disabled reporting.
     pub(crate) fn wait_for_exit_reports() -> io::Result<()> {
         if !DA1_SUPPORTED.load(Ordering::Relaxed) {

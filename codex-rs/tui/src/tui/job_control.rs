@@ -224,6 +224,7 @@ fn suspend_process() -> Result<()> {
     extern "C" fn record_job_resumed(_signal: libc::c_int) {
         JOB_RESUMED.store(true, Ordering::Release);
     }
+    super::live_palette::prepare_handoff()?;
     super::restore()?;
     super::terminal_stderr::pause()?;
     // SAFETY: both actions are initialized before they are passed to libc.

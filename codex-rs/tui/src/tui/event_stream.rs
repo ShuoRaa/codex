@@ -39,12 +39,20 @@ use super::TuiEvent;
 use super::size_monitor::SizeMonitor;
 
 /// Result type produced by an event source.
+#[cfg(any(windows, test))]
 pub type EventResult = std::io::Result<Event>;
+
+pub enum SourceEvent {
+    Input(Event),
+    #[cfg(unix)]
+    PaletteChanged,
+}
+type SourceResult = std::io::Result<SourceEvent>;
 
 /// Abstraction over a source of terminal events. Allows swapping in a fake for tests.
 /// Value in production is [`CrosstermEventSource`].
 pub trait EventSource: Send + 'static {
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<EventResult>>;
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<SourceResult>>;
 }
 
 /// Shared crossterm input state for all [`TuiEventStream`] instances. A single crossterm EventStream
@@ -61,7 +69,7 @@ struct BrokerInput<S: EventSource> {
     source: EventBrokerState<S>,
     // The first non-drag report (or end of input) belongs to the next poll, even
     // if a different stream takes over the shared terminal.
-    lookahead: Poll<Option<EventResult>>,
+    lookahead: Poll<Option<SourceResult>>,
     // Deliver focus changes captured during a thread transition before newer input.
     pending_focus: VecDeque<Event>,
     drain_failed: bool,
@@ -117,8 +125,9 @@ impl<S: EventSource + Default> EventBroker<S> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.source = EventBrokerState::Paused;
         // Only focus reports survive an input boundary.
-        if let Poll::Ready(Some(Ok(event @ (Event::FocusGained | Event::FocusLost)))) =
-            std::mem::replace(&mut state.lookahead, Poll::Pending)
+        if let Poll::Ready(Some(Ok(SourceEvent::Input(
+            event @ (Event::FocusGained | Event::FocusLost),
+        )))) = std::mem::replace(&mut state.lookahead, Poll::Pending)
         {
             state.pending_focus.push_back(event);
         }
@@ -161,7 +170,9 @@ impl<S: EventSource + Default> EventBroker<S> {
 
 /// Real crossterm-backed event source.
 pub struct CrosstermEventSource {
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    events: super::live_palette::PaletteInput,
+    #[cfg(not(any(unix, windows)))]
     events: crossterm::event::EventStream,
     #[cfg(windows)]
     events: super::windows_key_sequence::WindowsKeySequence<crossterm::event::EventStream>,
@@ -169,9 +180,12 @@ pub struct CrosstermEventSource {
 
 impl Default for CrosstermEventSource {
     fn default() -> Self {
+        #[cfg(not(unix))]
         let events = crossterm::event::EventStream::new();
         Self {
-            #[cfg(not(windows))]
+            #[cfg(unix)]
+            events: super::live_palette::PaletteInput::default(),
+            #[cfg(not(any(unix, windows)))]
             events,
             #[cfg(windows)]
             events: super::windows_key_sequence::WindowsKeySequence::new(events),
@@ -180,7 +194,7 @@ impl Default for CrosstermEventSource {
 }
 
 impl EventSource for CrosstermEventSource {
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<EventResult>> {
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<SourceResult>> {
         // Crossterm's Windows backend expects Win32 input records. If VT input is inherited or
         // restored by another console client, navigation keys arrive as literal escape bytes.
         #[cfg(windows)]
@@ -195,6 +209,8 @@ impl EventSource for CrosstermEventSource {
             let _ = super::windows_console::ensure_input_record_mode();
         }
 
+        #[cfg(not(unix))]
+        let result = result.map_ok(SourceEvent::Input);
         result
     }
 }
@@ -295,13 +311,19 @@ impl<S: EventSource + Default + Unpin> TuiEventStream<S> {
                     Poll::Pending => Pin::new(&mut *events).poll_next(cx),
                 };
                 match next {
-                    Poll::Ready(Some(Ok(mut event))) => {
+                    #[cfg(unix)]
+                    Poll::Ready(Some(Ok(SourceEvent::PaletteChanged))) => {
+                        return Poll::Ready(Some(TuiEvent::Draw));
+                    }
+                    Poll::Ready(Some(Ok(SourceEvent::Input(mut event)))) => {
                         if self.coalesce_divider_drags && is_left_drag(&event) {
                             // Only a captured divider uses absolute positions. Selection and
                             // scrolling need their full path. Bound work per poll for fairness.
                             for _ in 1..MAX_DRAG_REPORTS_PER_POLL {
                                 match Pin::new(&mut *events).poll_next(cx) {
-                                    Poll::Ready(Some(Ok(next))) if is_left_drag(&next) => {
+                                    Poll::Ready(Some(Ok(SourceEvent::Input(next))))
+                                        if is_left_drag(&next) =>
+                                    {
                                         event = next
                                     }
                                     boundary => {
@@ -385,8 +407,6 @@ impl<S: EventSource + Default + Unpin> TuiEventStream<S> {
             Event::Paste(pasted) => Some(TuiEvent::Paste(pasted)),
             Event::FocusGained => {
                 self.terminal_focused.store(true, Ordering::Relaxed);
-                // Keep the startup-cached palette: querying terminal colors here blocks the
-                // input loop, and a direct probe would discard keys typed during the refresh.
                 Some(TuiEvent::FocusGained)
             }
             Event::FocusLost => {
@@ -490,8 +510,10 @@ mod tests {
     }
 
     impl EventSource for FakeEventSource {
-        fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<EventResult>> {
-            Pin::new(&mut self.get_mut().rx).poll_recv(cx)
+        fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<SourceResult>> {
+            Pin::new(&mut self.get_mut().rx)
+                .poll_recv(cx)
+                .map_ok(SourceEvent::Input)
         }
     }
 

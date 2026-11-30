@@ -63,6 +63,7 @@ fn external_editors_keep_the_screen_and_return_the_draft() -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(/*secs*/ 10);
         while !editor.with_extension("sh.ready").exists() && Instant::now() < deadline {
             terminal.read_output(Duration::from_millis(/*millis*/ 50))?;
+            terminal.answer_startup_queries()?;
             terminal.ensure_running()?;
         }
         ensure!(

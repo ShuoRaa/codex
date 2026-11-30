@@ -72,6 +72,8 @@ mod input_boundary;
 #[cfg(unix)]
 mod job_control;
 mod link_pointer;
+#[cfg(unix)]
+mod live_palette;
 pub(crate) use link_pointer::PointerShape;
 #[cfg(test)]
 #[path = "tui/inline_image_history_tests.rs"]
@@ -360,6 +362,8 @@ fn restore_common(
         first_error.get_or_insert(err);
     }
     let _ = execute!(stdout(), DisableFocusChange);
+    #[cfg(unix)]
+    live_palette::restore_reporting();
     if raw_mode_restore == RawModeRestore::DrainAndDisable {
         #[cfg(unix)]
         if let Err(err) = crate::terminal_probe::wait_for_exit_reports() {
@@ -563,7 +567,7 @@ pub(crate) fn init() -> Result<InitializedTerminal> {
     );
 
     #[cfg(unix)]
-    crate::terminal_palette::set_default_colors_from_startup_probe(startup_probe.default_colors);
+    crate::terminal_palette::set_default_colors(startup_probe.default_colors);
 
     #[cfg(unix)]
     let cursor_pos = match startup_probe.cursor_position {
@@ -591,7 +595,7 @@ pub(crate) fn init() -> Result<InitializedTerminal> {
     #[cfg(windows)]
     // OSC replies can arrive after their deadline. Do not issue terminal queries before directory
     // trust and other protected startup screens have finished accepting their security decisions.
-    crate::terminal_palette::set_default_colors_from_startup_probe(/*colors*/ None);
+    crate::terminal_palette::set_default_colors(/*colors*/ None);
 
     let mut tui = CustomTerminal::with_options_and_cursor_position(backend, cursor_pos)?;
     #[cfg(unix)]
@@ -638,14 +642,14 @@ fn probe_windows_default_colors() {
                 default_colors = colors.is_some(),
                 "terminal default color probe completed"
             );
-            crate::terminal_palette::set_default_colors_from_startup_probe(colors);
+            crate::terminal_palette::set_default_colors(colors);
         }
         Err(err) => {
             tracing::warn!(
                 duration_ms = %started_at.elapsed().as_millis(),
                 "terminal default color probe failed: {err}"
             );
-            crate::terminal_palette::set_default_colors_from_startup_probe(/*colors*/ None);
+            crate::terminal_palette::set_default_colors(/*colors*/ None);
         }
     }
 }
@@ -991,6 +995,12 @@ impl Tui {
         self.event_broker.resume_events();
     }
 
+    #[cfg(unix)]
+    pub(crate) fn probe_default_colors_after_protected_startup(&mut self) {
+        live_palette::enable();
+        self.frame_requester.schedule_frame();
+    }
+
     /// Discover the visible Windows theme only after protected startup decisions have completed.
     #[cfg(windows)]
     pub(crate) fn probe_default_colors_after_protected_startup(&mut self) {
@@ -1057,13 +1067,24 @@ impl Tui {
     /// This pauses crossterm's stdin polling by dropping the underlying event stream, restores
     /// terminal modes and stderr while keeping raw mode enabled, then re-applies Codex TUI modes
     /// and stderr suppression before resuming events.
-    pub(crate) async fn with_restored<R, F, Fut>(&mut self, handoff: TerminalHandoff, f: F) -> R
+    pub(crate) async fn with_restored<R, E, F, Fut>(
+        &mut self,
+        handoff: TerminalHandoff,
+        f: F,
+    ) -> std::result::Result<R, E>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = R>,
+        Fut: Future<Output = std::result::Result<R, E>>,
+        E: From<std::io::Error>,
     {
         // Pause crossterm events to avoid stdin conflicts with external program `f`.
         self.pause_events();
+
+        #[cfg(unix)]
+        if let Err(err) = live_palette::prepare_handoff() {
+            self.resume_events();
+            return Err(err.into());
+        }
 
         // Restore both screens' input modes before giving the terminal to an editor. Repaint the
         // last frame on the alternate screen so separate-window editors leave Codex visible.
