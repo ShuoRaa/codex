@@ -107,8 +107,8 @@ pub fn default_bg() -> Option<(u8, u8, u8)> {
 }
 
 #[cfg(any(unix, windows))]
-pub(crate) fn set_default_colors_from_startup_probe(colors: Option<DefaultColors>) {
-    imp::set_default_colors_from_startup_probe(colors);
+pub(crate) fn set_default_colors(colors: Option<DefaultColors>) {
+    imp::set_default_colors(colors);
 }
 
 #[cfg(any(all(unix, not(test)), windows))]
@@ -152,7 +152,7 @@ mod imp {
         cache.get_or_init_with(query_default_colors)
     }
 
-    pub(super) fn set_default_colors_from_startup_probe(colors: Option<DefaultColors>) {
+    pub(super) fn set_default_colors(colors: Option<DefaultColors>) {
         if let Ok(mut cache) = default_colors_cache().lock() {
             cache.value = colors;
             cache.attempted = true;
@@ -180,7 +180,7 @@ mod imp {
     }
 
     #[cfg(any(unix, windows))]
-    pub(super) fn set_default_colors_from_startup_probe(_colors: Option<DefaultColors>) {}
+    pub(super) fn set_default_colors(_colors: Option<DefaultColors>) {}
 }
 
 /// The subset of Xterm colors that are usually consistent across terminals.

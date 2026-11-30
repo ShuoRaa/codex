@@ -62,6 +62,76 @@ fn startup_finishes_when_launcher_restores_blocking_input() -> Result<()> {
 }
 
 #[test]
+fn live_palette_changes_preserve_the_composer_draft() -> Result<()> {
+    let repo_root = codex_utils_cargo_bin::repo_root()?;
+    let codex_home = tempfile::tempdir()?;
+    write_test_config_with_bundled_models(codex_home.path(), &repo_root)?;
+    let mut terminal = PtyCodex::start(&repo_root, codex_home, &["--no-alt-screen"])?;
+    terminal.wait_for_startup()?;
+    terminal.wait_for_output_since(0, b"\x1b[?2031$p")?;
+    terminal.write_input(b"\x1b]10;rgb:ff/ff/ff\x07\x1b]11;rgb:00/00/00\x07\x1b[?2031;2$y")?;
+    terminal.wait_for_output_since(0, b"\x1b[?2031h")?;
+    terminal.write_input(b"\x1b[200~palette-draft\x1b[201~")?;
+    terminal.wait_for_screen("palette-draft")?;
+
+    let dark = vt100::Color::Rgb(30, 30, 30);
+    let light = vt100::Color::Rgb(244, 244, 244);
+    terminal.wait_for_draft_background("palette-draft", dark)?;
+    for (trigger, colors, paste, expected, background) in [
+        (
+            b"\x1b[?997;2n".as_slice(),
+            b"\x1b]10;rgb:00/00/00\x07\x1b]11;rgb:ff/ff/ff\x07".as_slice(),
+            "light",
+            "palette-draft light",
+            light,
+        ),
+        (
+            b"\x1b[O\x1b[I".as_slice(),
+            b"\x1b]11;rgb:00/00/00\x07\x1b]10;rgb:ff/ff/ff\x07".as_slice(),
+            "dark",
+            "palette-draft light dark",
+            dark,
+        ),
+    ] {
+        let start = terminal.output.len();
+        terminal.write_input(trigger)?;
+        terminal.wait_for_output_since(start, b"\x1b[?2031$p")?;
+        terminal.write_input(format!(" \x1b[200~{paste}\x1b[201~").as_bytes())?;
+        terminal.write_input(colors)?;
+        terminal.write_input(b"\x1b[?2031;1$y")?;
+        terminal.wait_for_screen(expected)?;
+        terminal.wait_for_draft_background(expected, background)?;
+    }
+    Ok(())
+}
+
+// xterm.js in VS Code can report mode 2031 as unknown while answering both OSC color queries.
+#[test]
+fn focused_terminal_without_theme_notifications_rechecks_its_palette() -> Result<()> {
+    let repo_root = codex_utils_cargo_bin::repo_root()?;
+    let codex_home = tempfile::tempdir()?;
+    write_test_config_with_bundled_models(codex_home.path(), &repo_root)?;
+    let mut terminal = PtyCodex::start(&repo_root, codex_home, &["--no-alt-screen"])?;
+    terminal.wait_for_startup()?;
+    terminal.wait_for_output_since(0, b"\x1b[?2031$p")?;
+    terminal.write_input(b"\x1b]10;rgb:ff/ff/ff\x07\x1b]11;rgb:00/00/00\x07\x1b[?2031;0$y")?;
+    // VS Code can send focus loss before the first keystroke and omit focus gain.
+    let start = terminal.output.len();
+    terminal.write_input(b"\x1b[O\x1b[200~idle-draft\x1b[201~")?;
+    terminal.wait_for_output_since(start, b"\x1b[?2031$p")?;
+    terminal.write_input(b"\x1b]10;rgb:ff/ff/ff\x07\x1b]11;rgb:00/00/00\x07\x1b[?2031;0$y")?;
+    terminal.wait_for_screen("idle-draft")?;
+    terminal.wait_for_draft_background("idle-draft", vt100::Color::Rgb(30, 30, 30))?;
+
+    // No key, focus or theme notification triggers this second query.
+    let start = terminal.output.len();
+    terminal.wait_for_output_since(start, b"\x1b[?2031$p")?;
+    terminal.write_input(b"\x1b]10;rgb:00/00/00\x07\x1b]11;rgb:ff/ff/ff\x07\x1b[?2031;0$y")?;
+    terminal.wait_for_draft_background("idle-draft", vt100::Color::Rgb(244, 244, 244))?;
+    Ok(())
+}
+
+#[test]
 fn focus_gained_with_unanswered_palette_queries_preserves_immediate_input() -> Result<()> {
     let repo_root = codex_utils_cargo_bin::repo_root()?;
     let codex_home = tempfile::tempdir()?;
@@ -70,17 +140,16 @@ fn focus_gained_with_unanswered_palette_queries_preserves_immediate_input() -> R
     let mut terminal = PtyCodex::start(&repo_root, codex_home, &["--no-alt-screen"])?;
     terminal.wait_for_startup()?;
 
-    let startup_output_len = terminal.output.len();
     let focus_started = Instant::now();
     terminal.write_input(format!("\u{1b}[I{FOCUS_PROBE_INPUT}").as_bytes())?;
-    terminal.wait_for_focus_input(FOCUS_PROBE_INPUT, focus_started, startup_output_len)?;
+    terminal.wait_for_focus_input(FOCUS_PROBE_INPUT, focus_started)?;
 
     let delayed_input = format!("{FOCUS_PROBE_INPUT}-delayed");
     let delayed_focus_started = Instant::now();
     terminal.write_input(b"\x1b[I")?;
     terminal.read_output(Duration::from_millis(/*millis*/ 20))?;
     terminal.write_input(delayed_input.as_bytes())?;
-    terminal.wait_for_focus_input(&delayed_input, delayed_focus_started, startup_output_len)?;
+    terminal.wait_for_focus_input(&delayed_input, delayed_focus_started)?;
 
     Ok(())
 }
@@ -343,7 +412,7 @@ pub(super) struct PtyCodex {
     pub(super) output: Vec<u8>,
     cursor_answered: bool,
     palette_answered: bool,
-    keyboard_answered: bool,
+    device_queries_answered_through: usize,
     _codex_home: TempDir,
 }
 
@@ -420,6 +489,8 @@ impl PtyCodex {
             .arg("-C")
             .arg(repo_root)
             .env("TERM", "xterm-256color")
+            .env("COLORTERM", "truecolor")
+            .env_remove("NO_COLOR")
             // This PTY answers its own capability probes; it is not inside the caller's mux.
             .env_remove("TMUX")
             .env_remove("TMUX_PANE")
@@ -448,9 +519,51 @@ impl PtyCodex {
             output: Vec::new(),
             cursor_answered: false,
             palette_answered: false,
-            keyboard_answered: false,
+            device_queries_answered_through: 0,
             _codex_home: codex_home,
         })
+    }
+
+    fn draft_background(&self, draft: &str) -> Option<vt100::Color> {
+        let screen = self.parser.screen();
+        screen
+            .rows(0, screen.size().1)
+            .enumerate()
+            .find_map(|(row, line)| {
+                let (prefix, _) = line.split_once(draft)?;
+                let col = u16::try_from(prefix.chars().count()).ok()?;
+                screen
+                    .cell(u16::try_from(row).ok()?, col)
+                    .map(vt100::Cell::bgcolor)
+            })
+    }
+
+    fn wait_for_draft_background(&mut self, draft: &str, expected: vt100::Color) -> Result<()> {
+        let deadline = Instant::now() + FOCUS_INPUT_TIMEOUT;
+        loop {
+            let actual = self.draft_background(draft);
+            if actual == Some(expected) {
+                return Ok(());
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "expected {expected:?} on {draft:?}, found {actual:?}"
+            );
+            self.read_output(Duration::from_millis(20))?;
+        }
+    }
+
+    fn wait_for_output_since(&mut self, start: usize, bytes: &[u8]) -> Result<()> {
+        let deadline = Instant::now() + STARTUP_TIMEOUT;
+        while !contains_bytes(&self.output[start..], bytes) {
+            self.ensure_running()?;
+            ensure!(
+                Instant::now() < deadline,
+                "missing terminal control sequence {bytes:?}"
+            );
+            self.read_output(Duration::from_millis(20))?;
+        }
+        Ok(())
     }
 
     pub(super) fn wait_for_startup(&mut self) -> Result<()> {
@@ -478,20 +591,9 @@ impl PtyCodex {
         );
     }
 
-    fn wait_for_focus_input(
-        &mut self,
-        input: &str,
-        focus_started: Instant,
-        startup_output_len: usize,
-    ) -> Result<()> {
+    fn wait_for_focus_input(&mut self, input: &str, focus_started: Instant) -> Result<()> {
         while focus_started.elapsed() < FOCUS_INPUT_TIMEOUT {
             self.read_output(Duration::from_millis(/*millis*/ 20))?;
-            let focus_output = &self.output[startup_output_len..];
-            ensure!(
-                !contains_bytes(focus_output, b"\x1b]10;?")
-                    && !contains_bytes(focus_output, b"\x1b]11;?"),
-                "focus regain queried terminal colors after the startup palette was cached",
-            );
             if self.screen_contains(input) {
                 return Ok(());
             }
@@ -511,12 +613,20 @@ impl PtyCodex {
             self.cursor_answered = true;
         }
 
-        if !self.keyboard_answered && contains_bytes(&self.output, b"\x1b[c") {
-            if contains_bytes(&self.output, b"\x1b[?u") {
+        // Both startup and the handoff to a shell/editor can request device attributes.
+        while let Some(position) = self.output[self.device_queries_answered_through..]
+            .windows(3)
+            .position(|bytes| bytes == b"\x1b[c")
+        {
+            let end = self.device_queries_answered_through + position + 3;
+            if contains_bytes(
+                &self.output[self.device_queries_answered_through..end],
+                b"\x1b[?u",
+            ) {
                 self.write_input(b"\x1b[?7u")?;
             }
             self.write_input(b"\x1b[?1;2c")?;
-            self.keyboard_answered = true;
+            self.device_queries_answered_through = end;
         }
 
         if !self.palette_answered
